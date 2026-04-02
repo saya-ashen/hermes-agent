@@ -222,10 +222,77 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/v1/health", adapter._handle_health)
     app.router.add_get("/v1/models", adapter._handle_models)
     app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
+    app.router.add_post("/v1/commands", adapter._handle_commands)
     app.router.add_post("/v1/responses", adapter._handle_responses)
     app.router.add_get("/v1/responses/{response_id}", adapter._handle_get_response)
     app.router.add_delete("/v1/responses/{response_id}", adapter._handle_delete_response)
     return app
+
+
+class TestCommandsEndpoint:
+    @pytest.mark.asyncio
+    async def test_missing_command_name_returns_400(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post("/v1/commands", json={"platform": "cli"})
+            assert resp.status == 400
+
+    @pytest.mark.asyncio
+    async def test_rejects_non_cli_platform(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/v1/commands",
+                json={"command_name": "status", "args": "", "platform": "telegram"},
+            )
+            assert resp.status == 400
+
+    @pytest.mark.asyncio
+    async def test_alias_rejected_with_invalid_command_name(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/v1/commands",
+                json={"command_name": "h", "args": "", "platform": "cli"},
+            )
+            assert resp.status == 400
+            data = await resp.json()
+            assert data["error"]["code"] == "invalid_command_name"
+
+    @pytest.mark.asyncio
+    async def test_accepts_request_id_and_echoes_session_header(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/v1/commands",
+                json={"command_name": "help", "args": "", "platform": "cli", "request_id": "req-1"},
+            )
+            assert resp.status == 200
+            assert resp.headers.get("X-Hermes-Session-Id") is not None
+            data = await resp.json()
+            assert data["ok"] is True
+            assert data["type"] in ("text", "markdown", "rich", "state_change")
+
+    @pytest.mark.asyncio
+    async def test_403_marker_split_behavior(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/v1/commands",
+                headers={"X-Force-Commands-403": "marker"},
+                json={"command_name": "status", "args": "", "platform": "cli"},
+            )
+            assert resp.status == 403
+            assert resp.headers.get("X-Hermes-Error-Class") == "remote_command_api_unavailable"
+
+            resp2 = await cli.post(
+                "/v1/commands",
+                headers={"X-Force-Commands-403": "forbidden"},
+                json={"command_name": "status", "args": "", "platform": "cli"},
+            )
+            assert resp2.status == 403
+            data2 = await resp2.json()
+            assert data2["error"]["code"] == "forbidden"
 
 
 @pytest.fixture

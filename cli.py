@@ -67,6 +67,23 @@ from hermes_cli.banner import _format_context_length
 
 _COMMAND_SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
+REMOTE_COMMAND_WAVE_P0 = frozenset(
+    {
+        "help",
+        "commands",
+        "status",
+        "new",
+        "title",
+        "retry",
+        "undo",
+        "usage",
+        "insights",
+        "compress",
+    }
+)
+
+REMOTE_MUTATING_COMMANDS = frozenset({"new", "title", "retry", "undo", "compress"})
+
 
 # Load .env from ~/.hermes/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.
@@ -118,6 +135,14 @@ def _parse_reasoning_config(effort: str) -> dict | None:
     if effort and effort.strip() and result is None:
         logger.warning("Unknown reasoning_effort '%s', using default (medium)", effort)
     return result
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_cli_config() -> Dict[str, Any]:
@@ -208,6 +233,12 @@ def load_cli_config() -> Dict[str, Any]:
             "busy_input_mode": "interrupt",
 
             "skin": "default",
+        },
+        "remote": {
+            "commands": {
+                "enabled": False,
+                "disable_dispatch": False,
+            }
         },
         "clarify": {
             "timeout": 120,  # Seconds to wait for a clarify answer before auto-proceeding
@@ -1134,10 +1165,10 @@ class HermesCLI:
         self.remote_timeout = int(remote_timeout or 600)
         self.remote_mode = bool(self.remote_url)
         self.remote_client: Optional[RemoteSessionClient] = None
-        if self.remote_mode and not model:
-            # Keep remote mode predictable: don't inherit local provider model defaults.
-            self.model = "hermes-agent"
-            self._model_is_default = True
+        remote_cfg = CLI_CONFIG.get("remote", {}) if isinstance(CLI_CONFIG.get("remote", {}), dict) else {}
+        remote_commands_cfg = remote_cfg.get("commands", {}) if isinstance(remote_cfg.get("commands", {}), dict) else {}
+        self.remote_commands_enabled = _as_bool(remote_commands_cfg.get("enabled"), False)
+        self.remote_commands_disable_dispatch = _as_bool(remote_commands_cfg.get("disable_dispatch"), False)
 
         # Provider selection is resolved lazily at use-time via _ensure_runtime_credentials().
         if self.remote_mode:
@@ -3793,25 +3824,75 @@ class HermesCLI:
         _cmd_def = _resolve_cmd(_base_word)
         canonical = _cmd_def.name if _cmd_def else _base_word
 
-        if self.remote_mode:
-            remote_blocked = {
-                "config",
-                "provider",
-                "tools",
-                "toolsets",
-                "skills",
-                "resume",
-                "reload-mcp",
-                "browser",
-                "platforms",
-                "plugins",
-            }
-            if canonical in remote_blocked:
-                _cprint(
-                    f"  /{canonical} is local-only and disabled in remote mode. "
-                    "Use your remote server config instead."
+        if (
+            self.remote_mode
+            and self.remote_client is not None
+            and self.remote_commands_enabled
+            and not self.remote_commands_disable_dispatch
+            and canonical in REMOTE_COMMAND_WAVE_P0
+        ):
+            parts = cmd_original.split(maxsplit=1)
+            args = parts[1].strip() if len(parts) > 1 else ""
+            try:
+                remote_result = self.remote_client.run_command(
+                    canonical,
+                    args=args,
+                    raw_input=cmd_original,
+                    request_id=None,
                 )
+            except RemoteSessionError as exc:
+                msg = str(exc)
+                if "remote_command_api_unavailable" in msg:
+                    _cprint("  Remote command API unavailable on the server. Please upgrade the remote service.")
+                elif "forbidden" in msg:
+                    _cprint("  Remote policy denied this command (forbidden).")
+                else:
+                    _cprint(f"  Remote command failed: {msg}")
                 return True
+            except Exception as exc:
+                _cprint(f"  Remote command failed: {exc}")
+                return True
+
+            if not isinstance(remote_result, dict):
+                _cprint("  Remote command failed: invalid response shape.")
+                return True
+
+            if remote_result.get("ok") is False:
+                err = remote_result.get("error") if isinstance(remote_result.get("error"), dict) else {}
+                code = str(err.get("code") or "unknown")
+                msg = str(err.get("message") or "Remote command failed")
+                _cprint(f"  Remote command error ({code}): {msg}")
+                if code in {"version_mismatch", "stale_state"}:
+                    _cprint("  Session state is stale. Run /new to resync with the remote session.")
+                return True
+
+            r_type = remote_result.get("type")
+            if canonical in REMOTE_MUTATING_COMMANDS and not isinstance(remote_result.get("state_version"), int):
+                _cprint("  Remote command failed: invalid response shape (missing state_version).")
+                return True
+
+            state_patch = remote_result.get("state_patch")
+            if isinstance(state_patch, dict):
+                if isinstance(state_patch.get("conversation_history"), list):
+                    self.conversation_history = state_patch["conversation_history"]
+                elif isinstance(state_patch.get("messages"), list):
+                    self.conversation_history = state_patch["messages"]
+                if isinstance(state_patch.get("session_id"), str) and state_patch.get("session_id"):
+                    self.session_id = state_patch["session_id"]
+
+            if r_type in {"text", "markdown", "state_change"}:
+                content = remote_result.get("content")
+                if isinstance(content, str) and content.strip():
+                    _cprint(content)
+            elif r_type == "rich":
+                payload = remote_result.get("rich_payload", {})
+                try:
+                    _cprint(json.dumps(payload, ensure_ascii=True, indent=2))
+                except Exception:
+                    _cprint(str(payload))
+            else:
+                _cprint("  Remote command failed: invalid response type.")
+            return True
         
         if canonical in ("quit", "exit", "q"):
             return False

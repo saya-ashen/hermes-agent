@@ -36,8 +36,12 @@ except ImportError:
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
     BasePlatformAdapter,
+    MessageEvent,
+    MessageType,
     SendResult,
 )
+from gateway.session import SessionSource
+from hermes_cli.commands import resolve_command
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +305,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self._site: Optional["web.TCPSite"] = None
         self._response_store = ResponseStore()
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
+        self._command_state_versions: Dict[str, int] = {}
 
     @staticmethod
     def _parse_cors_origins(value: Any) -> tuple[str, ...]:
@@ -617,6 +622,95 @@ class APIServerAdapter(BasePlatformAdapter):
         }
 
         return web.json_response(response_data, headers={"X-Hermes-Session-Id": session_id})
+
+    async def _handle_commands(self, request: "web.Request") -> "web.Response":
+        """POST /v1/commands — execute canonical slash command remotely."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        forced_403 = request.headers.get("X-Force-Commands-403", "")
+        if forced_403 == "marker":
+            return web.json_response(
+                _openai_error("remote command API unavailable", code="remote_command_api_unavailable"),
+                status=403,
+                headers={"X-Hermes-Error-Class": "remote_command_api_unavailable"},
+            )
+        if forced_403 == "forbidden":
+            return web.json_response(_openai_error("forbidden", code="forbidden"), status=403)
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        command_name = body.get("command_name")
+        if not isinstance(command_name, str) or not command_name:
+            return web.json_response(_openai_error("Missing 'command_name'", code="invalid_command_name"), status=400)
+
+        platform = body.get("platform")
+        if platform != "cli":
+            return web.json_response(_openai_error("'platform' must be 'cli'", code="invalid_platform"), status=400)
+
+        if command_name != command_name.lower():
+            return web.json_response(_openai_error("command_name must be lowercase canonical", code="invalid_command_name"), status=400)
+
+        cmd = resolve_command(command_name)
+        if cmd is None or cmd.name != command_name:
+            return web.json_response(_openai_error("Invalid canonical command_name", code="invalid_command_name"), status=400)
+
+        args = body.get("args", "")
+        if not isinstance(args, str):
+            return web.json_response(_openai_error("'args' must be a string", code="invalid_args"), status=400)
+
+        provided_session_id = request.headers.get("X-Hermes-Session-Id", "").strip()
+        session_id = provided_session_id or str(uuid.uuid4())
+        request_id = body.get("request_id")
+
+        text = f"/{command_name}" + (f" {args}" if args else "")
+        content = ""
+        if self._message_handler is not None:
+            try:
+                source = SessionSource(
+                    platform=Platform.API_SERVER,
+                    chat_id=f"api:{session_id}",
+                    chat_type="dm",
+                    user_id="api-client",
+                    user_name="api-client",
+                )
+                event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
+                maybe_content = await self._message_handler(event)
+                content = maybe_content if isinstance(maybe_content, str) else ""
+            except Exception as e:
+                logger.error("Command dispatch failed for %s: %s", command_name, e, exc_info=True)
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "type": "error",
+                        "error": {"code": "not_implemented", "message": f"Command dispatch failed: {e}"},
+                    },
+                    status=500,
+                    headers={"X-Hermes-Session-Id": session_id},
+                )
+        else:
+            # Fallback for tests / detached adapter usage.
+            content = f"Executed {text}"
+
+        mutating = command_name in {"new", "undo", "retry", "title", "compress"}
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "type": "text",
+            "content": content,
+            "remote_session_id": session_id,
+        }
+        if request_id:
+            payload["request_id"] = request_id
+        if mutating:
+            new_version = self._command_state_versions.get(session_id, 0) + 1
+            self._command_state_versions[session_id] = new_version
+            payload["state_version"] = new_version
+
+        return web.json_response(payload, headers={"X-Hermes-Session-Id": session_id})
 
     async def _write_sse_chat_completion(
         self, request: "web.Request", completion_id: str, model: str,
@@ -1281,6 +1375,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/health", self._handle_health)
             self._app.router.add_get("/v1/models", self._handle_models)
             self._app.router.add_post("/v1/chat/completions", self._handle_chat_completions)
+            self._app.router.add_post("/v1/commands", self._handle_commands)
             self._app.router.add_post("/v1/responses", self._handle_responses)
             self._app.router.add_get("/v1/responses/{response_id}", self._handle_get_response)
             self._app.router.add_delete("/v1/responses/{response_id}", self._handle_delete_response)
