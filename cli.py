@@ -489,6 +489,7 @@ import fire
 
 # Import the agent and tool systems
 from run_agent import AIAgent
+from agent.remote_client import RemoteSessionClient, RemoteSessionError
 from model_tools import get_tool_definitions, get_toolset_for_tool
 
 # Extracted CLI modules (Phase 3)
@@ -1046,6 +1047,9 @@ class HermesCLI:
         resume: str = None,
         checkpoints: bool = False,
         pass_session_id: bool = False,
+        remote_url: str = None,
+        remote_key: str = None,
+        remote_timeout: int = 600,
     ):
         """
         Initialize the Hermes CLI.
@@ -1125,6 +1129,11 @@ class HermesCLI:
 
         self._explicit_api_key = api_key
         self._explicit_base_url = base_url
+        self.remote_url = (remote_url or "").strip() or None
+        self.remote_key = remote_key
+        self.remote_timeout = int(remote_timeout or 600)
+        self.remote_mode = bool(self.remote_url)
+        self.remote_client: Optional[RemoteSessionClient] = None
 
         # Provider selection is resolved lazily at use-time via _ensure_runtime_credentials().
         self.requested_provider = (
@@ -1179,6 +1188,14 @@ class HermesCLI:
         self.checkpoints_enabled = checkpoints or cp_cfg.get("enabled", False)
         self.checkpoint_max_snapshots = cp_cfg.get("max_snapshots", 50)
         self.pass_session_id = pass_session_id
+
+        if self.remote_mode:
+            self.remote_client = RemoteSessionClient(
+                base_url=self.remote_url,
+                api_key=self.remote_key,
+                model=self.model,
+                timeout=self.remote_timeout,
+            )
         
         # Ephemeral system prompt: env var takes precedence, then config
         self.system_prompt = (
@@ -5782,23 +5799,26 @@ class HermesCLI:
         # register secure secret capture here as well.
         set_secret_capture_callback(self._secret_capture_callback)
 
-        # Refresh provider credentials if needed (handles key rotation transparently)
-        if not self._ensure_runtime_credentials():
-            return None
+        if self.remote_mode:
+            turn_route = {"model": self.model}
+        else:
+            # Refresh provider credentials if needed (handles key rotation transparently)
+            if not self._ensure_runtime_credentials():
+                return None
 
-        turn_route = self._resolve_turn_agent_config(message)
-        if turn_route["signature"] != self._active_agent_route_signature:
-            self.agent = None
+            turn_route = self._resolve_turn_agent_config(message)
+            if turn_route["signature"] != self._active_agent_route_signature:
+                self.agent = None
 
-        # Initialize agent if needed
-        if self.agent is None:
-            _cprint(f"{_DIM}Initializing agent...{_RST}")
-        if not self._init_agent(
-            model_override=turn_route["model"],
-            runtime_override=turn_route["runtime"],
-            route_label=turn_route["label"],
-        ):
-            return None
+            # Initialize agent if needed
+            if self.agent is None:
+                _cprint(f"{_DIM}Initializing agent...{_RST}")
+            if not self._init_agent(
+                model_override=turn_route["model"],
+                runtime_override=turn_route["runtime"],
+                route_label=turn_route["label"],
+            ):
+                return None
         
         # Pre-process images through the vision tool (Gemini Flash) so the
         # main model receives text descriptions instead of raw base64 image
@@ -5926,16 +5946,30 @@ class HermesCLI:
                 nonlocal result
                 agent_message = _voice_prefix + message if _voice_prefix else message
                 try:
-                    result = self.agent.run_conversation(
-                        user_message=agent_message,
-                        conversation_history=self.conversation_history[:-1],  # Exclude the message we just added
-                        stream_callback=stream_callback,
-                        task_id=self.session_id,
-                        persist_user_message=message if _voice_prefix else None,
-                    )
+                    if self.remote_mode:
+                        if self.remote_client is None:
+                            raise RemoteSessionError("Remote client is not initialized")
+                        result = self.remote_client.run_turn(
+                            user_message=agent_message,
+                            conversation_history=self.conversation_history[:-1],
+                            system_prompt=self.system_prompt or None,
+                            stream=self.streaming_enabled,
+                            stream_callback=stream_callback,
+                        )
+                    else:
+                        result = self.agent.run_conversation(
+                            user_message=agent_message,
+                            conversation_history=self.conversation_history[:-1],  # Exclude the message we just added
+                            stream_callback=stream_callback,
+                            task_id=self.session_id,
+                            persist_user_message=message if _voice_prefix else None,
+                        )
                 except Exception as exc:
                     logging.error("run_conversation raised: %s", exc, exc_info=True)
-                    _summary = getattr(self.agent, '_summarize_api_error', lambda e: str(e)[:300])(exc)
+                    if self.remote_mode:
+                        _summary = str(exc)[:300]
+                    else:
+                        _summary = getattr(self.agent, '_summarize_api_error', lambda e: str(e)[:300])(exc)
                     result = {
                         "final_response": f"Error: {_summary}",
                         "messages": [],
@@ -5970,19 +6004,25 @@ class HermesCLI:
                             # Signal TTS to stop on interrupt
                             if stop_event is not None:
                                 stop_event.set()
-                            self.agent.interrupt(interrupt_msg)
-                            # Debug: log to file (stdout may be devnull from redirect_stdout)
-                            try:
-                                _dbg = _hermes_home / "interrupt_debug.log"
-                                with open(_dbg, "a") as _f:
-                                    import time as _t
-                                    _f.write(f"{_t.strftime('%H:%M:%S')} interrupt fired: msg={str(interrupt_msg)[:60]!r}, "
-                                             f"children={len(self.agent._active_children)}, "
-                                             f"parent._interrupt={self.agent._interrupt_requested}\n")
-                                    for _ci, _ch in enumerate(self.agent._active_children):
-                                        _f.write(f"  child[{_ci}]._interrupt={_ch._interrupt_requested}\n")
-                            except Exception:
+                            if self.remote_mode:
+                                # Remote mode cannot interrupt the server-side run yet.
+                                # Queue input for the next turn.
                                 pass
+                            else:
+                                self.agent.interrupt(interrupt_msg)
+                            # Debug: log to file (stdout may be devnull from redirect_stdout)
+                            if not self.remote_mode and self.agent is not None:
+                                try:
+                                    _dbg = _hermes_home / "interrupt_debug.log"
+                                    with open(_dbg, "a") as _f:
+                                        import time as _t
+                                        _f.write(f"{_t.strftime('%H:%M:%S')} interrupt fired: msg={str(interrupt_msg)[:60]!r}, "
+                                                 f"children={len(self.agent._active_children)}, "
+                                                 f"parent._interrupt={self.agent._interrupt_requested}\n")
+                                        for _ci, _ch in enumerate(self.agent._active_children):
+                                            _f.write(f"  child[{_ci}]._interrupt={_ch._interrupt_requested}\n")
+                                except Exception:
+                                    pass
                             break
                     except queue.Empty:
                         # Force prompt_toolkit to flush any pending stdout
@@ -6001,11 +6041,12 @@ class HermesCLI:
             # The agent thread may have created AsyncOpenAI clients bound
             # to a per-thread event loop; if that loop is now closed, those
             # clients' __del__ would crash prompt_toolkit's loop on GC.
-            try:
-                from agent.auxiliary_client import cleanup_stale_async_clients
-                cleanup_stale_async_clients()
-            except Exception:
-                pass
+            if not self.remote_mode:
+                try:
+                    from agent.auxiliary_client import cleanup_stale_async_clients
+                    cleanup_stale_async_clients()
+                except Exception:
+                    pass
 
             # Flush any remaining streamed text and close the box
             self._flush_stream()
@@ -7775,6 +7816,9 @@ def main(
     w: bool = False,
     checkpoints: bool = False,
     pass_session_id: bool = False,
+    remote_url: str = None,
+    remote_key: str = None,
+    remote_timeout: int = 600,
 ):
     """
     Hermes Agent CLI - Interactive AI Assistant
@@ -7882,6 +7926,9 @@ def main(
         resume=resume,
         checkpoints=checkpoints,
         pass_session_id=pass_session_id,
+        remote_url=remote_url,
+        remote_key=remote_key,
+        remote_timeout=remote_timeout,
     )
 
     if parsed_skills:
@@ -7929,7 +7976,23 @@ def main(
             # Quiet mode: suppress banner, spinner, tool previews.
             # Only print the final response and parseable session info.
             cli.tool_progress_mode = "off"
-            if cli._ensure_runtime_credentials():
+            if cli.remote_mode:
+                try:
+                    if cli.remote_client is None:
+                        raise RemoteSessionError("Remote client is not initialized")
+                    result = cli.remote_client.run_turn(
+                        user_message=query,
+                        conversation_history=cli.conversation_history,
+                        system_prompt=cli.system_prompt or None,
+                        stream=False,
+                    )
+                    response = result.get("final_response", "") if isinstance(result, dict) else str(result)
+                    if response:
+                        print(response)
+                    print(f"\nsession_id: {cli.session_id}")
+                except Exception as exc:
+                    print(f"Error: {exc}")
+            elif cli._ensure_runtime_credentials():
                 turn_route = cli._resolve_turn_agent_config(query)
                 if turn_route["signature"] != cli._active_agent_route_signature:
                     cli.agent = None

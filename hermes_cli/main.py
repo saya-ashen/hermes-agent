@@ -579,7 +579,7 @@ def cmd_chat(args):
         # report "Session not found" with the original input
 
     # First-run guard: check if any provider is configured before launching
-    if not _has_any_provider_configured():
+    if not getattr(args, "remote_url", None) and not _has_any_provider_configured():
         print()
         print("It looks like Hermes isn't configured yet -- no API keys or providers found.")
         print()
@@ -644,6 +644,9 @@ def cmd_chat(args):
         "checkpoints": getattr(args, "checkpoints", False),
         "pass_session_id": getattr(args, "pass_session_id", False),
         "max_turns": getattr(args, "max_turns", None),
+        "remote_url": getattr(args, "remote_url", None),
+        "remote_key": getattr(args, "remote_key", None),
+        "remote_timeout": getattr(args, "remote_timeout", None),
     }
     # Filter out None values
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
@@ -3779,6 +3782,23 @@ For more help on a command:
         default=False,
         help="Include the session ID in the agent's system prompt"
     )
+    parser.add_argument(
+        "--remote-url",
+        default=None,
+        help="Route chat turns to a remote Hermes API server (chat mode)"
+    )
+    parser.add_argument(
+        "--remote-key",
+        default=None,
+        help="API key for remote Hermes API server"
+    )
+    parser.add_argument(
+        "--remote-timeout",
+        type=int,
+        default=600,
+        metavar="SECONDS",
+        help="HTTP timeout for remote mode requests (default: 600)"
+    )
     
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
     
@@ -3873,6 +3893,23 @@ For more help on a command:
         "--source",
         default=None,
         help="Session source tag for filtering (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists."
+    )
+    chat_parser.add_argument(
+        "--remote-url",
+        default=None,
+        help="Route chat turns to a remote Hermes API server (e.g. https://host:8080)"
+    )
+    chat_parser.add_argument(
+        "--remote-key",
+        default=None,
+        help="API key for remote Hermes API server"
+    )
+    chat_parser.add_argument(
+        "--remote-timeout",
+        type=int,
+        default=600,
+        metavar="SECONDS",
+        help="HTTP timeout for remote mode requests (default: 600)"
     )
     chat_parser.set_defaults(func=cmd_chat)
 
