@@ -160,6 +160,50 @@ class TestSingleQueryState:
         assert hasattr(cli, "_pending_input")
 
 
+class TestRemoteModeConfig:
+    def test_remote_mode_uses_remote_runtime_values(self):
+        cli_obj = _make_cli(
+            remote_url="https://remote.example",
+            remote_key="rk-1234",
+        )
+
+        assert cli_obj.remote_mode is True
+        assert cli_obj.provider == "remote"
+        assert cli_obj.requested_provider == "remote"
+        assert cli_obj.base_url == "https://remote.example"
+        assert cli_obj.api_key == "rk-1234"
+
+    def test_remote_mode_blocks_local_config_command(self):
+        cli_obj = _make_cli(remote_url="https://remote.example")
+
+        with patch.object(cli_obj, "show_config") as mock_show_config, patch("cli._cprint") as mock_cprint:
+            result = cli_obj.process_command("/config")
+
+        assert result is True
+        mock_show_config.assert_not_called()
+        if mock_cprint.called:
+            rendered = " ".join(str(call.args[0]) for call in mock_cprint.call_args_list if call.args)
+            assert "remote mode" in rendered.lower()
+
+    def test_remote_mode_blocks_local_resume_command(self):
+        cli_obj = _make_cli(remote_url="https://remote.example")
+
+        with patch.object(cli_obj, "_handle_resume_command") as mock_resume:
+            result = cli_obj.process_command("/resume abc")
+
+        assert result is True
+        mock_resume.assert_not_called()
+
+    def test_new_session_resets_remote_session_id(self):
+        cli_obj = _make_cli(remote_url="https://remote.example")
+        assert cli_obj.remote_client is not None
+        cli_obj.remote_client.remote_session_id = "remote-session-1"
+
+        cli_obj.new_session(silent=True)
+
+        assert cli_obj.remote_client.remote_session_id is None
+
+
 class TestHistoryDisplay:
     def test_history_numbers_only_visible_messages_and_summarizes_tools(self, capsys):
         cli = _make_cli()

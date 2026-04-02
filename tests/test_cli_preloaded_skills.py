@@ -125,3 +125,23 @@ def test_show_banner_does_not_print_skills():
     startup_lines = [line for line in print_calls if "Activated skills:" in line]
     assert len(startup_lines) == 0
     assert mock_banner.call_count == 1
+
+
+def test_main_remote_mode_skips_local_toolset_resolution(monkeypatch):
+    import cli as cli_mod
+
+    created = {}
+
+    def fake_cli(**kwargs):
+        created["cli"] = _DummyCLI(**kwargs)
+        return created["cli"]
+
+    monkeypatch.setattr(cli_mod, "HermesCLI", fake_cli)
+
+    with patch("hermes_cli.tools_config._get_platform_tools") as mock_get_platform_tools:
+        with pytest.raises(SystemExit):
+            cli_mod.main(remote_url="https://remote.example", list_tools=True)
+
+    mock_get_platform_tools.assert_not_called()
+    cli_obj = created["cli"]
+    assert cli_obj.kwargs["toolsets"] == []

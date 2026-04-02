@@ -1134,31 +1134,45 @@ class HermesCLI:
         self.remote_timeout = int(remote_timeout or 600)
         self.remote_mode = bool(self.remote_url)
         self.remote_client: Optional[RemoteSessionClient] = None
+        if self.remote_mode and not model:
+            # Keep remote mode predictable: don't inherit local provider model defaults.
+            self.model = "hermes-agent"
+            self._model_is_default = True
 
         # Provider selection is resolved lazily at use-time via _ensure_runtime_credentials().
-        self.requested_provider = (
-            provider
-            or CLI_CONFIG["model"].get("provider")
-            or os.getenv("HERMES_INFERENCE_PROVIDER")
-            or "auto"
-        )
-        self._provider_source: Optional[str] = None
-        self.provider = self.requested_provider
-        self.api_mode = "chat_completions"
+        if self.remote_mode:
+            self.requested_provider = "remote"
+            self._provider_source = "remote_url"
+            self.provider = "remote"
+            self.api_mode = "chat_completions"
+        else:
+            self.requested_provider = (
+                provider
+                or CLI_CONFIG["model"].get("provider")
+                or os.getenv("HERMES_INFERENCE_PROVIDER")
+                or "auto"
+            )
+            self._provider_source = None
+            self.provider = self.requested_provider
+            self.api_mode = "chat_completions"
         self.acp_command: Optional[str] = None
         self.acp_args: list[str] = []
-        self.base_url = (
-            base_url
-            or CLI_CONFIG["model"].get("base_url", "")
-            or os.getenv("OPENROUTER_BASE_URL", "")
-        ) or None
-        # Match key to resolved base_url: OpenRouter URL → prefer OPENROUTER_API_KEY,
-        # custom endpoint → prefer OPENAI_API_KEY (issue #560).
-        # Note: _ensure_runtime_credentials() re-resolves this before first use.
-        if self.base_url and "openrouter.ai" in self.base_url:
-            self.api_key = api_key or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
+        if self.remote_mode:
+            self.base_url = self.remote_url
+            self.api_key = self.remote_key
         else:
-            self.api_key = api_key or os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY")
+            self.base_url = (
+                base_url
+                or CLI_CONFIG["model"].get("base_url", "")
+                or os.getenv("OPENROUTER_BASE_URL", "")
+            ) or None
+            # Match key to resolved base_url: OpenRouter URL → prefer OPENROUTER_API_KEY,
+            # custom endpoint → prefer OPENAI_API_KEY (issue #560).
+            # Note: _ensure_runtime_credentials() re-resolves this before first use.
+            if self.base_url and "openrouter.ai" in self.base_url:
+                self.api_key = api_key or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
+            else:
+                self.api_key = api_key or os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY")
         self._nous_key_expires_at: Optional[str] = None
         self._nous_key_source: Optional[str] = None
         # Max turns priority: CLI arg > config file > env var > default
@@ -2951,26 +2965,38 @@ class HermesCLI:
         print("|" + " " * (pad // 2) + title + " " * (pad - pad // 2) + "|")
         print("+" + "-" * width + "+")
         print()
-        print("  -- Model --")
-        print(f"  Model:     {self.model}")
-        print(f"  Base URL:  {self.base_url}")
-        print(f"  API Key:   {api_key_display}")
-        print()
-        print("  -- Terminal --")
-        print(f"  Environment:  {terminal_env}")
-        if terminal_env == "ssh":
-            ssh_host = os.getenv("TERMINAL_SSH_HOST", "not set")
-            ssh_user = os.getenv("TERMINAL_SSH_USER", "not set")
-            ssh_port = os.getenv("TERMINAL_SSH_PORT", "22")
-            print(f"  SSH Target:   {ssh_user}@{ssh_host}:{ssh_port}")
-        print(f"  Working Dir:  {terminal_cwd}")
-        print(f"  Timeout:      {terminal_timeout}s")
-        print()
-        print("  -- Agent --")
-        print(f"  Max Turns:  {self.max_turns}")
-        print(f"  Toolsets:   {', '.join(self.enabled_toolsets) if self.enabled_toolsets else 'all'}")
-        print(f"  Verbose:    {self.verbose}")
-        print()
+        if self.remote_mode:
+            print("  -- Remote --")
+            print(f"  Model:          {self.model}")
+            print(f"  Remote URL:     {self.remote_url}")
+            print(f"  Remote API Key: {api_key_display}")
+            print(f"  HTTP Timeout:   {self.remote_timeout}s")
+            print()
+            print("  -- Local Config Scope --")
+            print("  Runtime provider/toolset config is ignored in remote mode.")
+            print("  Display and interaction settings still apply locally.")
+            print()
+        else:
+            print("  -- Model --")
+            print(f"  Model:     {self.model}")
+            print(f"  Base URL:  {self.base_url}")
+            print(f"  API Key:   {api_key_display}")
+            print()
+            print("  -- Terminal --")
+            print(f"  Environment:  {terminal_env}")
+            if terminal_env == "ssh":
+                ssh_host = os.getenv("TERMINAL_SSH_HOST", "not set")
+                ssh_user = os.getenv("TERMINAL_SSH_USER", "not set")
+                ssh_port = os.getenv("TERMINAL_SSH_PORT", "22")
+                print(f"  SSH Target:   {ssh_user}@{ssh_host}:{ssh_port}")
+            print(f"  Working Dir:  {terminal_cwd}")
+            print(f"  Timeout:      {terminal_timeout}s")
+            print()
+            print("  -- Agent --")
+            print(f"  Max Turns:  {self.max_turns}")
+            print(f"  Toolsets:   {', '.join(self.enabled_toolsets) if self.enabled_toolsets else 'all'}")
+            print(f"  Verbose:    {self.verbose}")
+            print()
         print("  -- Session --")
         print(f"  Started:     {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
         print(f"  Config File: {config_path} {config_status}")
@@ -3077,6 +3103,9 @@ class HermesCLI:
                     self.agent._todo_store = TodoStore()
                 except Exception:
                     pass
+
+        if self.remote_mode and self.remote_client is not None:
+            self.remote_client.remote_session_id = None
             if hasattr(self.agent, "_invalidate_system_prompt"):
                 self.agent._invalidate_system_prompt()
 
@@ -3763,6 +3792,26 @@ class HermesCLI:
         _base_word = cmd_lower.split()[0].lstrip("/")
         _cmd_def = _resolve_cmd(_base_word)
         canonical = _cmd_def.name if _cmd_def else _base_word
+
+        if self.remote_mode:
+            remote_blocked = {
+                "config",
+                "provider",
+                "tools",
+                "toolsets",
+                "skills",
+                "resume",
+                "reload-mcp",
+                "browser",
+                "platforms",
+                "plugins",
+            }
+            if canonical in remote_blocked:
+                _cprint(
+                    f"  /{canonical} is local-only and disabled in remote mode. "
+                    "Use your remote server config instead."
+                )
+                return True
         
         if canonical in ("quit", "exit", "q"):
             return False
@@ -7907,9 +7956,13 @@ def main(
                 else:
                     toolsets_list.append(str(t))
     else:
-        # Use the shared resolver so MCP servers are included at runtime
-        from hermes_cli.tools_config import _get_platform_tools
-        toolsets_list = sorted(_get_platform_tools(CLI_CONFIG, "cli"))
+        if remote_url:
+            # In remote mode, local runtime toolsets are managed by the server.
+            toolsets_list = []
+        else:
+            # Use the shared resolver so MCP servers are included at runtime
+            from hermes_cli.tools_config import _get_platform_tools
+            toolsets_list = sorted(_get_platform_tools(CLI_CONFIG, "cli"))
     
     parsed_skills = _parse_skills_argument(skills)
 
