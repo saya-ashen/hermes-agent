@@ -291,3 +291,133 @@ class TestProviderResolution:
         cli = _make_cli()
         assert isinstance(cli.model, str)
         assert isinstance(cli.model, str) and '/' in cli.model
+
+
+class TestRemoteCommandRouting:
+    def _make_remote_cli(self, monkeypatch, config_overrides=None):
+        cfg = {
+            "remote": {
+                "commands": {
+                    "enabled": True,
+                    "disable_dispatch": False,
+                }
+            }
+        }
+        if config_overrides:
+            cfg.update(config_overrides)
+        return _make_cli(remote_url="https://example.com", remote_key="sk-test", config_overrides=cfg)
+
+    def test_remote_p0_command_uses_run_command_when_enabled(self, monkeypatch):
+        cli = self._make_remote_cli(monkeypatch)
+        cli.show_help = MagicMock()
+        cli.remote_client.run_command = MagicMock(return_value={
+            "ok": True,
+            "type": "text",
+            "content": "remote help",
+        })
+
+        cli.process_command("/help")
+
+        cli.remote_client.run_command.assert_called_once_with(
+            "help",
+            args="",
+            raw_input="/help",
+            request_id=None,
+        )
+        cli.show_help.assert_not_called()
+
+    def test_remote_flag_off_keeps_existing_local_behavior(self, monkeypatch):
+        cli = self._make_remote_cli(
+            monkeypatch,
+            config_overrides={"remote": {"commands": {"enabled": False, "disable_dispatch": False}}},
+        )
+        cli.show_help = MagicMock()
+        cli.remote_client.run_command = MagicMock()
+
+        cli.process_command("/help")
+
+        cli.show_help.assert_called_once()
+        cli.remote_client.run_command.assert_not_called()
+
+    def test_remote_kill_switch_disables_remote_dispatch(self, monkeypatch):
+        cli = self._make_remote_cli(
+            monkeypatch,
+            config_overrides={"remote": {"commands": {"enabled": True, "disable_dispatch": True}}},
+        )
+        cli.show_help = MagicMock()
+        cli.remote_client.run_command = MagicMock()
+
+        cli.process_command("/help")
+
+        cli.show_help.assert_called_once()
+        cli.remote_client.run_command.assert_not_called()
+
+    def test_alias_is_sent_as_canonical_command_name(self, monkeypatch):
+        cli = self._make_remote_cli(monkeypatch)
+        cli.remote_client.run_command = MagicMock(return_value={
+            "ok": True,
+            "type": "state_change",
+            "state_version": 1,
+            "state_patch": {},
+        })
+
+        cli.process_command("/reset")
+
+        cli.remote_client.run_command.assert_called_once()
+        args, kwargs = cli.remote_client.run_command.call_args
+        assert args[0] == "new"
+        assert kwargs["raw_input"] == "/reset"
+
+    def test_non_p0_command_stays_local(self, monkeypatch):
+        cli = self._make_remote_cli(monkeypatch)
+        cli.show_config = MagicMock()
+        cli.remote_client.run_command = MagicMock()
+
+        cli.process_command("/config")
+
+        cli.show_config.assert_called_once()
+        cli.remote_client.run_command.assert_not_called()
+
+    def test_unavailable_remote_command_api_shows_explicit_message(self, monkeypatch, capsys):
+        cli = self._make_remote_cli(monkeypatch)
+        cli.remote_client.run_command = MagicMock(side_effect=Exception("remote_command_api_unavailable"))
+        printed = []
+        monkeypatch.setitem(cli.process_command.__globals__, "_cprint", lambda text: printed.append(str(text)))
+
+        cli.process_command("/help")
+        output = "\n".join(printed).lower()
+        assert "remote" in output and "unavailable" in output
+
+    def test_state_patch_applies_before_next_turn(self, monkeypatch):
+        cli = self._make_remote_cli(monkeypatch)
+        cli.conversation_history = [{"role": "user", "content": "old"}]
+        cli.remote_client.run_command = MagicMock(return_value={
+            "ok": True,
+            "type": "state_change",
+            "content": "reset",
+            "state_version": 2,
+            "state_patch": {
+                "conversation_history": [{"role": "assistant", "content": "fresh"}],
+                "session_id": "remote-session-2",
+            },
+        })
+
+        cli.process_command("/new")
+
+        assert cli.conversation_history == [{"role": "assistant", "content": "fresh"}]
+        assert cli.session_id == "remote-session-2"
+
+    def test_version_mismatch_error_shows_resync_guidance(self, monkeypatch, capsys):
+        cli = self._make_remote_cli(monkeypatch)
+        cli.remote_client.run_command = MagicMock(return_value={
+            "ok": False,
+            "type": "error",
+            "error": {"code": "version_mismatch", "message": "stale client state"},
+        })
+        printed = []
+        monkeypatch.setitem(cli.process_command.__globals__, "_cprint", lambda text: printed.append(str(text)))
+
+        cli.process_command("/undo")
+        output = "\n".join(printed).lower()
+        assert "version_mismatch" in output
+        assert "/new" in output

@@ -489,6 +489,15 @@ DEFAULT_CONFIG = {
         "timeout": 60,
     },
 
+    "remote": {
+        "commands": {
+            # Gate remote slash-command forwarding in CLI remote mode.
+            "enabled": False,
+            # Emergency kill switch to force local behavior even when enabled.
+            "disable_dispatch": False,
+        }
+    },
+
     # Permanently allowed dangerous command patterns (added via "always" approval)
     "command_allowlist": [],
     # User-defined quick commands that bypass the agent loop (type: exec only)
@@ -519,7 +528,7 @@ DEFAULT_CONFIG = {
     },
 
     # Config schema version - bump this when adding new required fields
-    "_config_version": 11,
+    "_config_version": 12,
 }
 
 # =============================================================================
@@ -535,6 +544,7 @@ ENV_VARS_BY_VERSION: Dict[int, List[str]] = {
         "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_ALLOWED_USERS"],
     10: ["TAVILY_API_KEY"],
     11: ["TERMINAL_MODAL_MODE"],
+    12: [],
 }
 
 # Required environment variables with metadata for migration prompts.
