@@ -10,6 +10,28 @@
 
 ---
 
+## Implementation Update (2026-04-02)
+
+- Status: Completed and manually merged by user.
+- Completed scope:
+  - Added remote command client transport (`POST /v1/commands`) with compatibility mapping, deterministic `403` split handling, and response-union validation.
+  - Added API endpoint `/v1/commands` with canonical `command_name` enforcement, alias rejection, platform validation, and session header continuity.
+  - Added CLI remote-mode P0 command dispatch with rollout gate (`remote.commands.enabled`) and kill switch (`remote.commands.disable_dispatch`).
+  - Added state synchronization handling (`state_patch`, `state_version`) and explicit guidance for `version_mismatch` / `stale_state`.
+  - Added/updated tests across remote client, API server, and CLI routing paths.
+- Implemented files:
+  - `agent/remote_client.py`
+  - `gateway/platforms/api_server.py`
+  - `cli.py`
+  - `hermes_cli/config.py`
+  - `tests/agent/test_remote_client.py`
+  - `tests/gateway/test_api_server.py`
+  - `tests/test_cli_init.py`
+- Verification snapshot:
+  - `python -m pytest tests/agent/test_remote_client.py tests/test_cli_init.py tests/gateway/test_api_server.py -q` -> `151 passed`
+  - `python -m pytest tests/gateway/ tests/test_model_tools.py -q` -> `1856 passed, 1 skipped`
+  - `python -m pytest tests/test_cli_init.py -q` -> `32 passed`
+
 ### Task 1: Remote client command API (TDD)
 
 **Files:**
